@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Новогоднее музыкальное лото</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#0f1e3d;color:#fff}
+main{max-width:860px;margin:0 auto;padding:20px}
+h1{text-align:center;margin:8px 0 16px}
+button,.btn{font:inherit;border:0;border-radius:10px;padding:12px 18px;background:#e9eefb;color:#0f1e3d;cursor:pointer;text-decoration:none;display:inline-block}
+button.main{background:#d7263d;color:#fff;font-weight:700}
+.row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin:14px 0}
+.stage{position:relative;aspect-ratio:16/9;background:#000;border-radius:14px;overflow:hidden}
+.stage iframe{width:100%;height:100%;border:0}
+#cover{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#1b2f5c;font-size:40px;text-align:center;padding:20px}
+#answer{text-align:center;font-size:30px;font-weight:700;min-height:1.4em;margin-top:14px}
+textarea{width:100%;min-height:150px;border-radius:10px;padding:12px;font:inherit}
+section{margin-top:26px}
+.cards{display:grid;gap:20px}
+.card{background:#fff;color:#111;border-radius:12px;padding:16px}
+.card h2{margin:0 0 4px;text-align:center}
+.card p{margin:0 0 10px;text-align:center}
+.grid{display:grid;border-top:2px solid #111;border-left:2px solid #111}
+.cell{border-right:2px solid #111;border-bottom:2px solid #111;aspect-ratio:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:4px;font-size:13px;overflow:hidden;overflow-wrap:anywhere}
+.cell b{display:block}
+.cell.empty{color:#999}
+.cell.hit{background:#ffd54a}
+@media print{
+  @page{size:A4 portrait;margin:12mm}
+  body{background:#fff;color:#000}
+  main{max-width:none;padding:0}
+  main>*:not(#cardsBox),#cardsBox>.row,#cardsBox>h3{display:none!important}
+  .cards{display:block}
+  .card{break-after:page;border-radius:0;padding:0}
+  .card:last-child{break-after:auto}
+  .cell.hit{background:none}
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>🎄 Новогоднее музыкальное лото 🎶</h1>
+  <div class="stage"><div id="player"></div><div id="cover">Нажмите «Следующая песня»</div></div>
+  <div id="answer"></div>
+  <div class="row">
+    <button class="main" id="next">▶ Следующая песня</button>
+    <button id="replay">↺ Ещё раз</button>
+    <button id="pause">⏸ Пауза / дальше</button>
+    <button id="reveal">👀 Показать ответ</button>
+  </div>
+  <div class="row">
+    <label>Отрывок: <select id="len"><option value="30">30 с</option><option value="45">45 с</option><option value="60">60 с</option><option value="0">без ограничения</option></select></label>
+    <label><input type="checkbox" id="auto" checked> Следующая включается сама</label>
+    <label>Пауза между песнями: <select id="gap"><option value="0" selected>без паузы</option><option value="3">3 с</option><option value="5">5 с</option><option value="10">10 с</option><option value="20">20 с</option></select></label>
+    <button id="mark">📌 Припев здесь</button>
+    <span id="startInfo"></span>
+  </div>
+
+  <section id="lyricsBox" hidden>
+    <div class="row"><a class="btn" id="search" target="_blank" rel="noopener">🔎 Текст песни</a></div>
+    <textarea id="lyrics" placeholder="Сюда можно вставить текст песни — он сохранится в этом браузере"></textarea>
+  </section>
+
+  <section><h3>Уже сыграли (<span id="count">0</span>)</h3><ol id="played"></ol>
+    <div class="row"><button id="reset">Начать игру заново</button></div></section>
+
+  <section id="cardsBox">
+    <h3>Бланки команд (жёлтым — то, что уже играло)</h3>
+    <div class="row"><button class="main" onclick="window.print()">🖨 Распечатать бланки</button></div>
+    <div class="cards" id="cards"></div>
+  </section>
+</main>
+<script src="songs.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const load = (k, d) => JSON.parse(localStorage.getItem(k)) ?? d;
+const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+let played = load('played', []).filter(id => SONGS.some(s => s.id === id));
+const starts = load('starts', {}), texts = load('texts', {});
+let player, ready = false, current = null, timer = null;
+let waiting = null, hold = false; // отсчёт до следующей песни; hold — ведущий остановил автопереход
+const song = id => SONGS.find(s => s.id === id);
+const name = s => s.artist ? `${s.artist} — ${s.title}` : s.title;
+const startOf = s => starts[s.id] ?? s.start ?? 0;
+
+window.onYouTubeIframeAPIReady = () => {
+  player = new YT.Player('player', {
+    playerVars: {rel: 0, playsinline: 1},
+    events: {
+      onReady: () => ready = true,
+      onStateChange: e => { if (e.data === 0 && current && player.getVideoData().video_id === current.id) finished(); },
+      onError: () => $('cover').textContent = 'Этот ролик не играет в игре — замените ссылку'
+    }
+  });
+};
+
+function stopAuto() { clearInterval(waiting); waiting = null; }
+// отрывок закончился: считаем паузу и включаем следующую песню
+function finished() {
+  clearInterval(timer);
+  if (waiting || hold || !$('auto').checked || played.length >= SONGS.length) return;
+  let left = +$('gap').value;
+  if (!left) return $('next').click();
+  const tick = () => $('startInfo').textContent = `следующая через ${left} с`;
+  tick();
+  waiting = setInterval(() => {
+    if (--left > 0) return tick();
+    stopAuto(); $('next').click();
+  }, 1000);
+}
+
+function play() {
+  if (!ready || !current) return;
+  clearInterval(timer); stopAuto(); hold = false;
+  const from = startOf(current), len = +$('len').value;
+  player.loadVideoById({videoId: current.id, startSeconds: from});
+  $('startInfo').textContent = `старт: ${from} с`;
+  // стежимо за часом самого ролика, щоб реклама чи буферизація не з'їдали уривок
+  let started = false;
+  if (len) timer = setInterval(() => {
+    if (player.getPlayerState() === 1 && player.getVideoData().video_id === current.id
+        ) {
+      const t = player.getCurrentTime();
+      if (t < from + len) started = true;
+      else if (started) { player.pauseVideo(); finished(); }
+    }
+  }, 300);
+}
+function hide(text) { $('cover').hidden = false; $('cover').textContent = text; $('answer').textContent = ''; $('lyricsBox').hidden = true; }
+
+$('next').onclick = () => {
+  if (!ready) return alert('Плеер YouTube ещё загружается — попробуйте через несколько секунд.');
+  const left = SONGS.filter(s => !played.includes(s.id));
+  if (!left.length) return alert('Все песни уже сыграли.');
+  current = left[Math.floor(Math.random() * left.length)];
+  played.push(current.id); save('played', played);
+  hide(`🎵 Песня №${played.length}`); draw(); play();
+};
+$('replay').onclick = () => { if (current) { clearInterval(timer); play(); } };
+$('pause').onclick = () => {
+  if (!ready || !current) return;
+  clearInterval(timer);
+  if (waiting) { stopAuto(); hold = true; $('startInfo').textContent = 'автопереход остановлен'; return; }
+  hold = player.getPlayerState() === 1;
+  player.getPlayerState() === 1 ? player.pauseVideo() : player.playVideo();
+};
+$('reveal').onclick = () => {
+  if (!current) return;
+  stopAuto(); hold = true; // поки дивимось відповідь, наступна не вмикається
+  $('cover').hidden = true;
+  $('answer').textContent = name(current);
+  $('lyricsBox').hidden = false;
+  $('lyrics').value = texts[current.id] ?? '';
+  $('search').href = 'https://www.google.com/search?q=' + encodeURIComponent(name(current) + ' текст песни');
+};
+$('lyrics').oninput = e => { texts[current.id] = e.target.value; save('texts', texts); };
+$('auto').onchange = () => { if (!$('auto').checked) stopAuto(); };
+$('mark').onclick = () => {
+  if (!current) return;
+  starts[current.id] = Math.floor(player.getCurrentTime()); save('starts', starts);
+  $('startInfo').textContent = `✓ запомнил: ${starts[current.id]} с`;
+};
+$('reset').onclick = () => {
+  if (!confirm('Очистить список сыгранных песен?')) return;
+  stopAuto(); played = []; current = null; save('played', played); clearInterval(timer);
+  if (ready) player.stopVideo();
+  hide('Нажмите «Следующая песня»'); draw();
+};
+
+// Бланки: однакові після кожного перезавантаження (набір залежить від номера команди)
+function rng(seed) { return () => (seed = (seed * 48271) % 2147483647) / 2147483647; }
+function shuffle(a, r) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+const size = CARD_SIDE * CARD_SIDE;
+function cardSongs(team) {
+  const r = rng(2027 * 1000 + team * 7919);
+  for (let i = 0; i < 10; i++) r();
+  const picked = shuffle([...SONGS], r).slice(0, size);
+  while (picked.length < size) picked.push(null);
+  return shuffle(picked, r);
+}
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; }
+function draw() {
+  $('count').textContent = played.length;
+  $('played').replaceChildren(...played.map((id, i) =>
+    // поточну пісню не називаємо, доки не почалась наступна
+    el('li', '', current && id === current.id && !$('cover').hidden ? '…играет сейчас' : name(song(id)))));
+  $('cards').replaceChildren(...Array.from({length: TEAMS}, (_, t) => {
+    const card = el('div', 'card'), grid = el('div', 'grid');
+    grid.style.gridTemplateColumns = `repeat(${CARD_SIDE},1fr)`;
+    card.append(el('h2', '', `🎄 Музыкальное лото · Команда ${t + 1}`), el('p', '', 'Зачеркните песню, когда узнали её. Собрали линию — кричите «Лото!»'));
+    cardSongs(t + 1).forEach((s, i) => {
+      const hidden = s && current && s.id === current.id && !$('cover').hidden;
+      const c = el('div', 'cell' + (!s ? ' empty' : played.includes(s.id) && !hidden ? ' hit' : ''));
+      if (s) { c.append(el('b', '', s.title), el('span', '', s.artist)); } else c.textContent = `песня ${i + 1}`;
+      grid.append(c);
+    });
+    card.append(grid); return card;
+  }));
+}
+$('reveal').addEventListener('click', draw);
+draw();
+</script>
+<script src="https://www.youtube.com/iframe_api"></script>
+</body>
+</html>
